@@ -40,6 +40,7 @@ const WAIT_MS = 5000
  * Only the most recent event counts, with a generous freshness window.
  */
 const screenState = { at: 0, path: '', screen: 'unknown' }
+let reportReceivedAt = 0
 
 const SCREEN_BY_API = [
   ['api_port/port', 'port'],
@@ -71,8 +72,10 @@ const SCREEN_BY_API = [
 
 poi.onResponse(detail => {
   const path = String((detail && detail.path) || '')
+  if (path.endsWith('api_req_mission/result')) reportReceivedAt = Date.now()
   for (const [suffix, screen] of SCREEN_BY_API) {
     if (path.endsWith(suffix)) {
+      reportReceivedAt = 0
       screenState.at = Date.now()
       screenState.path = path
       screenState.screen = screen
@@ -175,32 +178,46 @@ const BLANK_TAP_BLOCKED = new Set([
  * @param {boolean} portShowing whether the 出撃 template is visible
  */
 function blankTapDecision(screen, portShowing) {
-  if (BLANK_TAP_BLOCKED.has(screen)) return { ok: false, reason: `screen:${screen}` }
   if (screen === 'port') return { ok: true, via: 'api' }
+  // The 出撃 template is drawn on the port and nowhere else, so a hit proves what is on screen even
+  // when the last API announcement says otherwise.  `api_get_member/ship3` / `unsetslot` are mapped to
+  // `remodel` but can arrive while the port is up: measured right after a sortie came home, the
+  // announcement read `remodel`, an expedition report was waiting, and every blank tap was refused
+  // with `跳过母港空白点击：screen:remodel` — the report stayed up and the quest task kept failing on
+  // 「打开任务界面前没能确认在母港」 until the player cleared it by hand.
   if (portShowing) return { ok: true, via: 'template' }
+  if (BLANK_TAP_BLOCKED.has(screen)) return { ok: false, reason: `screen:${screen}` }
   return { ok: false, reason: 'screen:unknown' }
 }
 
 /**
  * May the blank port spot be pressed right now?
  *
- * Two independent sources have to agree that the port is what is showing, because a wrong
- * answer presses a real control on a screen full of them:
+ * Two sources, and either one is proof that (900,430) is the port's blank artwork:
  *
  *   - the API's most recent screen announcement (authoritative while fresh)
  *   - the 出撃 template, which is what `portIsShowing()` trusts
+ *   - the expedition result-panel template: the result page hides 出撃, so only its own panel can
+ *     recognise it when the API announcement has gone stale (the same `remodel` case above)
  *
- * A stale signal answers `unknown`, and that is *not* permission: it is exactly the state
- * the factory screen leaves behind.  Being conservative here costs one dismissed report that
- * a later pass will clear; being optimistic costs a stray press on another screen.
+ * A stale signal that nothing confirms is *not* permission: it is exactly the state the factory
+ * screen leaves behind.  Being conservative there costs one dismissed report that a later pass will
+ * clear; being optimistic costs a stray press on another screen.
  *
  * @returns {Promise<{ok: boolean, via?: string, reason?: string}>}
  */
 async function portBlankAllowed() {
   const api = apiScreen()
-  // The template check costs a screenshot, so it is only paid when the API has nothing to say.
-  const showing = api.screen === 'port' ? false : await portIsShowing().catch(() => false)
-  return blankTapDecision(api.screen, showing)
+  if (api.screen === 'port') return blankTapDecision('port', false)
+  // The template check costs a screenshot, so it is only paid when the API does not already agree.
+  const showing = await portIsShowing().catch(() => false)
+  if (showing) return blankTapDecision(api.screen, true)
+  // The result page is the one overlay that covers 出撃: without its own template a stale announcement
+  // left it unclosable, which is how the same incident got stuck a second time after the report was
+  // accepted.
+  const result = await resultScreenShowing().catch(() => ({ ok: false }))
+  if (result.ok) return { ok: true, via: 'result' }
+  return blankTapDecision(api.screen, false)
 }
 
 /**
@@ -969,6 +986,35 @@ async function dispatchAll(batch) {
   return { ok: sent.length > 0, sent, failed, reason: reason || undefined }
 }
 
+// 決定 slides the mission title left. A single capture can still show the
+// detail panel or a moving title. Only observe while waiting, never re-click.
+async function waitForFleetScreen(detail, deckId, stage, timeoutMs = WAIT_MS) {
+  const deadline = Date.now() + timeoutMs
+  let issue
+  do {
+    const frame = await expeditionFrame()
+    if (!frame || !expeditionVision.controlVisible(frame, 'expedition.fleet-heading')) {
+      issue = '未识别到舰队选择栏'
+    } else if (!expeditionVision.confirmsFleetScreen(frame, detail)) {
+      issue = '远征标题未匹配'
+    } else {
+      const selected = expeditionVision.selectedFleet(frame)
+      if (!selected) issue = '无法识别当前舰队'
+      else if (selected !== Number(deckId)) {
+        if (stage === 'decide') return { ok: true, selected }
+        issue = `当前为第 ${selected} 舰队，等待第 ${deckId} 舰队`
+      } else if (stage !== 'resupply' && expeditionVision.controlVisible(frame, REQUIRED.resupply)) {
+        return { ok: true, selected, resupply: true }
+      } else if (expeditionVision.canStart(frame)) {
+        return { ok: true, selected }
+      } else issue = `第 ${deckId} 舰队的「遠征開始」按钮未启用`
+    }
+    if (Date.now() >= deadline) break
+    await pacing.pause(350)
+  } while (Date.now() < deadline)
+  return { ok: false, reason: issue }
+}
+
 async function dispatchInner(deckId, missionId, spec, options) {
   // No server-call listener here: this client does not deliver a usable
   // `api_req_mission/start` to the plugin, so success is read from poi's fleet state
@@ -1006,26 +1052,18 @@ async function dispatchInner(deckId, missionId, spec, options) {
 
   const controls = expeditionVision.controls
   await clickExpeditionPoint(controls[REQUIRED.decide], '远征「決定」')
-  let frame = await expeditionFrame()
-  if (!expeditionVision.confirmsFleetScreen(frame, detail)) {
-    return { ok: false, reason: `无法确认远征 ${spec.number} 的舰队选择页` }
-  }
-  if (expeditionVision.selectedFleet(frame) !== Number(deckId)) {
+  let fleet = await waitForFleetScreen(detail, deckId, 'decide')
+  if (fleet.ok && fleet.selected !== Number(deckId)) {
     await clickExpeditionPoint(controls[fleetAnchor(deckId)], `选择第 ${deckId} 舰队`)
-    frame = await expeditionFrame()
+    fleet = await waitForFleetScreen(detail, deckId, 'switch')
   }
-  if (expeditionVision.controlVisible(frame, REQUIRED.resupply) &&
-      expeditionVision.confirmsFleetScreen(frame, detail) && expeditionVision.selectedFleet(frame) === Number(deckId)) {
+  if (fleet.ok && fleet.resupply) {
     await clickExpeditionPoint(controls[REQUIRED.resupply], '远征前补给')
     await pacing.pause(3500)
-    frame = await expeditionFrame()
+    fleet = await waitForFleetScreen(detail, deckId, 'resupply')
   }
-
-  if (!expeditionVision.confirmsFleetScreen(frame, detail) || expeditionVision.selectedFleet(frame) !== Number(deckId)) {
-    return { ok: false, reason: `远征 ${spec.number} 或第 ${deckId} 舰队无法确认，已停止` }
-  }
-  if (!expeditionVision.canStart(frame)) {
-    return { ok: false, reason: `第 ${deckId} 舰队的「遠征開始」按钮未启用，已停止` }
+  if (!fleet.ok) {
+    return { ok: false, reason: `无法确认远征 ${spec.number} 的舰队选择页（${fleet.reason}），已停止` }
   }
   await clickExpeditionPoint(controls[REQUIRED.start], '遠征開始')
 
@@ -1194,6 +1232,15 @@ async function returnToPort(maxSteps = 3, options = {}) {
     return { ok: false, via: 'login', reason: '游戏尚未进入' }
   }
 
+  // A reward page can outlive the fleet state and the last API announcement.
+  // Recover it before acting on any stale quest or menu signal.
+  if ((await resultScreenShowing().catch(() => null))?.ok) {
+    const cleared = await dismissResultScreens({ ...options, verifiedOnly: true })
+    if (!cleared.ok) return cleared
+    await finishAtPort()
+    return { ok: true, via: 'report' }
+  }
+
   // The quest screen has its own 母港 button, in its own bottom-left corner.  The port's
   // coordinate does nothing there, so this is handled explicitly rather than falling
   // through to the generic 「母港」 press below.
@@ -1207,13 +1254,6 @@ async function returnToPort(maxSteps = 3, options = {}) {
   }
 
   if (options.verifiedOnly) {
-    if ((await resultScreenShowing().catch(() => ({ ok: false }))).ok) {
-      await tapPortBlank({ source: '清除远征报告' })
-      if (await waitForVisiblePort()) {
-        await finishAtPort()
-        return { ok: true, via: 'report' }
-      }
-    }
     return { ok: false, reason: '未识别到母港或侧栏返回按钮' }
   }
 
@@ -1434,9 +1474,7 @@ async function refreshExpeditionStateInner(options = {}) {
   // Give the report a moment to appear before tapping: it is drawn a beat after the
   // state flips, and tapping an empty screen does nothing.
   await pacing.pause(1500)
-  log.info('刷新后点画面中央清掉报告')
-  await dismissResultScreens()
-  return { ok: true }
+  return dismissResultScreens(options)
 }
 
 /**
@@ -1467,70 +1505,83 @@ async function waitForDeckRefresh(before, timeoutMs = 6000) {
  * tapping past it lands on the bare port and opens whatever is under the cursor, which
  * is how the flow used to wander into other screens after a fleet came home.
  */
-async function dismissResultScreens() {
-  // A tap on the report position is issued unconditionally, and the port is only consulted afterwards.
-  //
-  // Neither of the two things that could gate the first tap is reliable:
-  //
-  //   - `reportOverlayUp()` matches the result page's artwork, which differs from expedition to
-  //     expedition.  A page it did not recognise meant zero taps while the overlay swallowed every press
-  //     aimed behind it: measured, three presses of 任務 went into the result page and the quest screen
-  //     never opened.
-  //   - `portIsShowing()` answers "yes" for the second or two a report page takes to animate in, with the
-  //     出撃 button still visible behind the half-drawn overlay.  Measured: "没有报告需要清除，已在母港"
-  //     one second after the report press, followed by two more taps to clear the page that had appeared
-  //     in the meantime.
-  //
-  // The tap itself costs nothing — the player confirmed it lands on empty artwork when nothing is
-  // covering the screen — so pressing first and asking second is both cheaper and more reliable.
-  const MAX_TAPS = 4
-  for (let tap = 0; tap < MAX_TAPS; tap += 1) {
-    if (tap > 0 && (await portIsShowing())) {
-      log.info(`清除报告 ${tap} 次后回到母港`)
-      return { ok: true, via: 'report taps', taps: tap }
+async function dismissResultScreens(options = {}) {
+  let taps = 0
+  let misses = 0
+  // The receipt and the reward page are separate. Animation can consume early
+  // presses, and several fleets may return together. Never advance a bare 次.
+  for (let poll = 0; poll < 20 && taps < 12; poll++) {
+    const page = await resultScreenShowing().catch(() => null)
+    if (page?.reward) {
+      misses = 0
+      if (!page.next) {
+        await pacing.pause(450)
+        continue
+      }
+      await bridge.clickGameDirect(1145, 665, {
+        source: '远征奖励页「次」', manual: Boolean(options.manual), force: true, jitter: 0,
+      })
+      await bridge.hoverAway().catch(() => {})
+    } else {
+      const home = await portIsShowing().catch(() => false)
+      if (home && (taps || options.verifiedOnly || !(poi.getFleets() || []).some(d => poi.fleetMission(d).state === 2))) {
+        reportReceivedAt = 0
+        return { ok: true, via: 'report taps', taps }
+      }
+      const freshReport = !options.verifiedOnly && taps < 4 && reportReceivedAt > 0 &&
+        Date.now() - reportReceivedAt < 18000 && apiScreen().screen === 'port'
+      if (!page?.ok && !home && !freshReport) {
+        // During a transition wait for the next recognizable screen. A stale
+        // port packet alone must never trigger presses on another menu.
+        if (++misses >= 5) break
+        await pacing.pause(500)
+        continue
+      }
+      misses = 0
+      const cleared = await tapPortBlank({ source: home ? '打开待领远征报告' : '翻过远征结果页', manual: options.manual })
+      if (!cleared.tapped) break
     }
-    // "Press first and ask second" still needs the one question that matters: is the port the
-    // screen we are on?  Otherwise the press lands on whatever else is drawn at (900,430) — on
-    // 工廠 that is a build-dock row, which is a real control.
-    // eslint-disable-next-line no-await-in-loop
-    const cleared = await tapPortBlank({ source: `清除报告 ${tap + 1}/${MAX_TAPS}` })
-    if (!cleared.tapped) break
-    await pacing.pause(1400)
+    taps++
+    await pacing.pause(1600)
   }
-  if (await portIsShowing()) return { ok: true, via: 'report taps' }
-  // the API may know the port even when the template is obscured (a report toast can
-  // be drawn over the bottom bar); accept it only after the taps above failed
-  const home = await waitForPort(4000)
-  if (home.ok && (await portIsShowing())) {
-    log.info('已回到母港')
-    return home
-  }
-  log.warn('仍在远征结果页')
-  return { ok: false }
+  if (await portIsShowing().catch(() => false)) return { ok: true, via: 'report taps', taps }
+  const reason = `远征报告翻页 ${taps} 次后仍未确认母港`
+  log.warn(reason)
+  return { ok: false, taps, reason, reportPending: true }
 }
 
-/**
- * Positive test for the port.
- *
- * Two sources, and the API is asked first because it is the client's own statement about where it
- * is.  A template match answers a narrower question — "is the 出撃 button drawn right now?" — and it
- * can say no on a screen that is unmistakably the port: the button is animated, so a pointer resting
- * near it, or a frame caught mid-transition, breaks the match.  Measured: after composing a fleet and
- * pressing 母港, `api_port/port` had arrived and this still returned false, so `returnToPort` pressed
- * 母港 a second time — which left the port for a sub-screen — and the flow reported it could not get
- * home while sitting on the port.
- *
- * The template is still needed: several screens the flow can stand on fire no response at all (the
- * supply screen, the sortie map), and there `apiScreen()` keeps reporting the last screen that did.
- * So a template hit is accepted on its own, and a template miss is only believed when the API agrees
- * there is somewhere else to be.
- *
- * The threshold stays strict for the same reason as before: on the real port this template scores
- * 1.00 and the expedition-results page ~0.72, so relaxing it would "find" the port on the results
- * page and strand the flow there.
- *
- * @returns {Promise<boolean>}
- */
+// In 1200x720 game coordinates the bonus and item panels have two separate
+// white rules and teal headings. The left profile rule is a third independent
+// landmark. Neither the portrait, rewards nor fleet text are stable.
+function rewardPanel(frame) {
+  if (frame?.width !== 1200 || frame.height !== 720 || !frame.data) return null
+  const data = frame.data
+  function rule(x, top, bottom) {
+    for (let dx = -4; dx <= 4; dx++) {
+      let light = 0
+      for (let y = top; y < bottom; y += 2) {
+        const i = (y * frame.width + x + dx) * 4
+        if (data[i] > 175 && data[i + 1] > 175 && data[i + 2] > 175) light++
+      }
+      if (light > (bottom - top) * 0.4) return true
+    }
+    return false
+  }
+  function teal(x, y, w, h) {
+    let count = 0
+    for (let j = y; j < y + h; j++) {
+      for (let i = (j * frame.width + x) * 4, end = i + w * 4; i < end; i += 4) {
+        if (data[i + 1] > 100 && data[i + 2] > 100 && Math.min(data[i + 1], data[i + 2]) - data[i] > 45) count++
+      }
+    }
+    return count
+  }
+  if (!rule(88, 118, 252) || !rule(592, 120, 445) || !rule(592, 508, 674) ||
+      teal(606, 117, 178, 42) < 180 || teal(606, 506, 168, 42) < 180) return null
+  const next = teal(1100, 620, 90, 90) > 1600 && teal(1120, 642, 50, 46) > 550
+  return { ok: true, reward: true, next, score: 1 }
+}
+
 /**
  * Is the expedition result page on screen?
  *
@@ -1553,6 +1604,8 @@ async function resultScreenShowing() {
   }
   if (!frame) return { ok: false, score: 0 }
 
+  const reward = rewardPanel(frame)
+  if (reward) return reward
   const patch = loadResultPanel()
   if (!patch) return { ok: false, score: 0 }
 
@@ -1712,21 +1765,29 @@ async function clearPortOverlays(options = {}) {
     if (home) {
       const covering = await reportOverlayUp().catch(() => false)
       if (!covering) return { taps: 0, ok: true }
-    } else if (apiScreen().screen !== 'port') {
+    } else {
       // Not the port — so there is no port overlay here to clear, and REPORT_TAP is not blank
       // artwork on any other screen: on 編成 (900,430) is the roster list, on the sortie menu it
       // is the map list, on 工廠 it is the build-dock column.  The old code read "the port's
       // buttons are not visible" as "a report is covering the port" and tapped four times per
       // call, measured while the 編成 screen was up: it ate the navigation, the 出撃 refresh
-      // found nothing, and the cycle died on 「进出撃后状态没有刷新」 with a 60s cooldown.  A stale
-      // API signal lands here too — "don't know where we are" is not evidence that something is
-      // in the way.
-      return { taps: 0, ok: false, skipped: true, reason: 'not-port' }
+      // found nothing, and the cycle died on 「进出撃后状态没有刷新」 with a 60s cooldown.
+      //
+      // The question is delegated to `portBlankAllowed()` rather than asked of `apiScreen()` alone:
+      // a stale announcement (`remodel`, from a ship3/unsetslot refresh that landed on the port)
+      // used to skip the clear while the report page was up, and a template-confirmed port or result
+      // page is exactly the case that has to be tapped.
+      const allowed = await portBlankAllowed().catch(() => ({ ok: false }))
+      if (!allowed.ok) return { taps: 0, ok: false, skipped: true, reason: 'not-port' }
     }
     // announced `port` but its buttons are hidden: that *is* a report covering the port.
   }
   let taps = 0
   for (let i = 0; i < tries; i += 1) {
+    if ((await resultScreenShowing().catch(() => null))?.ok) {
+      const result = await dismissResultScreens({ ...options, verifiedOnly: true })
+      return { ...result, taps: taps + result.taps }
+    }
     // Tapped without asking a template first, and without waiting for the screen to change.
     //
     // `reportOverlayUp()` matches one expedition's artwork, and the report of a different expedition
@@ -1975,6 +2036,7 @@ async function resupplyInner(deckId) {
 }
 
 module.exports = {
+  waitForFleetScreen,
   dispatch,
   dispatchAll,
   resupply,
@@ -1990,6 +2052,7 @@ module.exports = {
   clearPendingReports,
   portIsShowing,
   resultScreenShowing,
+  rewardPanel,
   returnToPort,
   hasSidebarHome,
   sidebarHomeShowing,

@@ -29,14 +29,17 @@ const STORAGE = 'practiceProgress'
 let busy = false
 let atBattle = false
 let pendingStart = false
+let pendingResult = null
 
 poi.onResponse(event => {
   const path = String(event.path || '')
   if (path.endsWith(PATH.battle)) {
+    pendingResult = null
     atBattle = true
     pendingStart = false
   }
   if (path.endsWith(PATH.port) || path.endsWith(PATH.list)) {
+    pendingResult = null
     atBattle = false
     pendingStart = false
   }
@@ -117,6 +120,8 @@ async function waitControl(name) {
 async function openLobby(events) {
   const home = await expedition.returnToPort(3, { verifiedOnly: true })
   if (!home.ok) throw new Error('演习开始前未能确认返回母港')
+  const supplied = await require('./resupply-flow').ensureSupplied(1)
+  if (!supplied.ok) throw new Error(supplied.reason || '演习前补给失败')
   await anchors.click(bridge, 'port.sortie', { local: true, guardMs: 0 })
   const entry = await waitControl('entry')
   const from = events.length
@@ -146,11 +151,20 @@ function roster(config) {
   })
 }
 
-async function prepareFleet(config, quest, key) {
+function plannedFleet(config, quest) {
   const available = roster(config)
   const ships = quest ? plan.trainingFleet(available, config.traineeIds || [], quest.rules, catalog)
     : plan.fixedFleet(config.fixedShips, available)
-  const ids = ships.map(ship => ship.api_id)
+  return ships.map(ship => ship.api_id)
+}
+
+function questActive(no) {
+  const live = questData.normalise(poi.getQuests()?.activeQuests?.[no])
+  return live.no === no && live.state === questData.STATE.IN_PROGRESS && !questData.readyToCollect(no)
+}
+
+async function prepareFleet(config, quest, key) {
+  const ids = plannedFleet(config, quest)
   if (!current(config, key)) throw new Error('演习设置或时段已变更')
   if (ids.join(',') !== domain.deckShipIds(1).join(',')) {
     const previous = domain.deckShipIds(1)
@@ -161,8 +175,6 @@ async function prepareFleet(config, quest, key) {
       throw new Error(result.reason || '演习编队后未能核对第一舰队')
     }
   }
-  const supplied = await require('./resupply-flow').ensureSupplied(1)
-  if (!supplied.ok) throw new Error(supplied.reason || '演习前补给失败')
   return ids.join(',')
 }
 
@@ -183,16 +195,23 @@ async function syncQuest(quest, config, key, accept) {
   return result.action
 }
 
-async function finishBattle(events, from, config) {
+async function finishBattle(events, from, config, recovery = false) {
   let choseNight = false
   let resultClicks = 0
-  const deadline = Date.now() + 90000
+  let settling = false
+  let deadline = Date.now() + 120000
   while (Date.now() < deadline) {
     const result = eventAfter(events, from, PATH.result)
     if (result && (eventAfter(events, from, PATH.port) || eventAfter(events, from, PATH.list))) return result
+    if (result && !settling) {
+      settling = true
+      deadline = Date.now() + 60000
+      if (!recovery && atBattle) pendingResult = result
+    }
     const frame = await anchors.grabFrame(bridge)
     if (result && ui.locate(frame, 'list') && !ui.locate(frame, 'fleet') && !ui.locate(frame, 'challenge')) {
       atBattle = false
+      pendingResult = null
       return result
     }
     if (!result && !choseNight && (await night.nightShowing(frame)).ok) {
@@ -202,16 +221,17 @@ async function finishBattle(events, from, config) {
       await sleep(1300)
       continue
     }
-    const next = await resultNext.resultNextShowing(frame)
-    if (next.ok && resultClicks < 5) {
+    const next = result && (ui.resultButton(frame) || (await resultNext.resultNextShowing(frame)).at)
+    if (next && resultClicks < 8 && atBattle && settings.get().master && settings.get().practice.enabled) {
       resultClicks++
-      await tap(next.at, '确认演习结算')
+      await tap(next, '确认演习结算')
       await sleep(1500)
     } else {
       await sleep(600)
     }
   }
-  throw new Error('演习结算未能确认退出，已停止')
+  if (!settling) throw new Error('等待演习战果超时，未收到结算数据')
+  throw new Error(`演习已收到战果，点击「次」${resultClicks} 次后未确认退出`)
 }
 
 async function fight(row, events, config, key, expectedFleet) {
@@ -274,15 +294,25 @@ async function fight(row, events, config, key, expectedFleet) {
   log.info(`演习第 ${row.index + 1} 场结算 ${rank}`)
 }
 
-async function run() {
+async function run(recovery = false) {
   if (busy) return { ok: false, reason: '演习流程已在执行' }
   const { master, practice: config } = settings.get()
   const now = Date.now()
   const { key } = plan.windowAt(now)
-  if (!master || !plan.planDue(config, readProgress(), now)) return { ok: true, action: 'skip' }
+  if (!master || (recovery ? !config.enabled || !pendingResult : !plan.planDue(config, readProgress(), now))) {
+    return { ok: true, action: 'skip' }
+  }
   busy = true
   const { events, off } = observe()
   try {
+    if (recovery) {
+      // One retry for our own timed-out result. The next normal run reads
+      // opponent states from the lobby before it can start another battle.
+      events.push(pendingResult)
+      pendingResult = null
+      await finishBattle(events, 0, config, true)
+      return { ok: true, action: 'recovered' }
+    }
     let quest
     if (config.mode === 'quest') {
       try {
@@ -302,13 +332,18 @@ async function run() {
       if (quest) await syncQuest(quest, config, key, false)
       return { ok: true, action: 'finished' }
     }
-    const home = await expedition.returnToPort(3, { verifiedOnly: true })
-    if (!home.ok) throw new Error('检查演习列表后未确认返回母港')
-    if (quest && !(await syncQuest(quest, config, key, false))) return { ok: true, action: 'settled' }
-    const expectedFleet = await prepareFleet(config, quest, key)
-    if (quest && !(await syncQuest(quest, config, key, true))) return { ok: true, action: 'settled' }
-    if (!current(config, key)) return { ok: true, action: 'skip' }
-    rows = await openLobby(events)
+    // openLobby already supplied deck 1. Keep the verified list unless we
+    // actually have to visit the quest board or change the fleet.
+    let expectedFleet = domain.deckShipIds(1).join(',')
+    if ((quest && !questActive(quest.no)) || plannedFleet(config, quest).join(',') !== expectedFleet) {
+      const home = await expedition.returnToPort(3, { verifiedOnly: true })
+      if (!home.ok) throw new Error('检查演习列表后未确认返回母港')
+      if (quest && !(await syncQuest(quest, config, key, false))) return { ok: true, action: 'settled' }
+      expectedFleet = await prepareFleet(config, quest, key)
+      if (quest && !(await syncQuest(quest, config, key, true))) return { ok: true, action: 'settled' }
+      if (!current(config, key)) return { ok: true, action: 'skip' }
+      rows = await openLobby(events)
+    }
     while (remaining().length && current(config, key)) {
       await fight(remaining()[0], events, config, key, expectedFleet)
       const done = !remaining().length
@@ -320,8 +355,6 @@ async function run() {
         if (action !== 'active' && !done) throw new Error('演习任务已不在进行中，停止后续演习')
       }
       if (done || !current(config, key)) return { ok: true, action: 'finished' }
-      const supplied = await require('./resupply-flow').ensureSupplied(1)
-      if (!supplied.ok) throw new Error(supplied.reason || '演习前补给失败')
       rows = await openLobby(events)
     }
     if (plan.windowAt().key === key && !remaining().length) {
@@ -340,4 +373,4 @@ async function run() {
   }
 }
 
-module.exports = { run, readProgress, battleOpen }
+module.exports = { run, readProgress, battleOpen, canRecover: () => !busy && atBattle && !!pendingResult }
