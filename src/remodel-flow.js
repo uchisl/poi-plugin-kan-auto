@@ -377,7 +377,7 @@ function normalSlotContains(shipId, instanceId) {
  * Removing an earlier slot in KanColle compacts later slots upward; removing bottom-to-top
  * avoids shifting subsequent targets, and keeps slot indices aligned.
  */
-function orderedStepSlots(slots) {
+function orderedStepSlots(slots, shipId) {
   const removes = []
   const equips = []
   const expansion = []
@@ -389,7 +389,34 @@ function orderedStepSlots(slots) {
   }
   removes.sort((a, b) => b.slot - a.slot)
   equips.sort((a, b) => a.slot - b.slot)
-  return [...removes, ...equips, ...expansion]
+  const ordinary = slots.filter(p => p && p.slot !== 6)
+  const current = ordinary.map(p => readShipSlot(shipId, p.slot)?.instanceId || 0)
+  if (!equips.some(p => current.includes(p.instanceId))) return [...removes, ...equips, ...expansion]
+
+  // Release equipment by replacing its source first. A direct swap has no free
+  // source, so remove one item and account for the game's left compaction.
+  const actions = []
+  const release = slot => {
+    actions.push({ slot, action: 'remove', expected: current[slot] })
+    current.splice(slot, 1)
+    current.push(0)
+  }
+  for (const p of removes) if (current[p.slot]) release(p.slot)
+  for (let i = 0; i < ordinary.length * 3; i++) {
+    const pending = ordinary.filter(p => p.instanceId && p.instanceId !== current[p.slot])
+    if (!pending.length) return [...actions, ...expansion]
+    const empty = current.indexOf(0)
+    const next = pending.find(p => !current.includes(p.instanceId) && (empty < 0 || p.slot <= empty))
+    if (next) {
+      actions.push({ ...next, action: 'equip' })
+      current[next.slot] = next.instanceId
+    } else {
+      const source = Math.max(...pending.map(p => current.indexOf(p.instanceId)))
+      if (source < 0) break
+      release(source)
+    }
+  }
+  throw new Error('无法安全安排同舰装备换位')
 }
 
 async function waitForSlotChange(shipId, slotIndex, previousInstanceId, timeoutMs = 8000) {
@@ -456,6 +483,8 @@ async function equipOneSlot(ship, slotPlan, caps, options = {}) {
   const previousInstanceId = current ? current.instanceId : 0
 
   if (slotPlan.action === 'remove') {
+    if (slotPlan.expected && previousInstanceId !== slotPlan.expected)
+      return { ok: false, reason: '同舰换位前装备已变化，停止卸下' }
     if (!previousInstanceId) return { ok: true, skipped: true }
     if (!caps.canRemove) {
       if (options.ignoreEmptyWithoutRemove) {
@@ -483,7 +512,8 @@ async function equipOneSlot(ship, slotPlan, caps, options = {}) {
     return { ok: true }
   }
 
-  if (current && current.masterId === slotPlan.masterId) {
+  if (current && current.masterId === slotPlan.masterId &&
+      (!options.useFilter || current.instanceId === slotPlan.instanceId)) {
     return { ok: true, already: true }
   }
 
@@ -560,8 +590,24 @@ async function equipOneSlot(ship, slotPlan, caps, options = {}) {
     }
 
     const holder = equipment.equippedMap().get(slotPlan.instanceId) || 0
-    if (holder !== selected.holder || (holder && options.deckMembers.includes(holder))) {
-      return { ok: false, reason: '装备持有者已变化或属于同队，停止换装' }
+    if (holder !== selected.holder || (holder && domain.dockedShipIds().has(holder))) {
+      return { ok: false, reason: '装备持有者已变化或入渠，停止换装' }
+    }
+    if (fromTeammate) {
+      // Re-allocate after opening the picker. Never take a copy now needed by its donor.
+      const live = domain.getDeck(options.deckId)?.api_ship || []
+      if (!filtered || holder === ship.id || options.deckMembers.some((id, i) => id !== Math.max(0, Number(live[i]) || 0))) {
+        return { ok: false, reason: '无法确认同队装备来源，停止换装' }
+      }
+      const fresh = previewLoadout(options.deckId, options.deckMembers, options.desiredEquips, options)
+      const donor = fresh.plan.steps.find(step => step.shipId === holder)
+      const recipient = fresh.plan.steps.find(step => step.shipId === ship.id)
+      if (!donor?.changed || !recipient?.slots.some(p => p.action === 'equip' && p.slot === slotPlan.slot &&
+        p.instanceId === slotPlan.instanceId && p.fromShip === holder)) {
+        return { ok: false, reason: '同队装备分配已变化，停止换装' }
+      }
+    } else if (holder && !equipment.available().some(e => e.instanceId === slotPlan.instanceId)) {
+      return { ok: false, reason: '装备持有者已编入舰队，停止换装' }
     }
     const rowPt = equipRowPoint(rowInPage)
     await tap(rowPt, `选装备第 ${rowInPage + 1} 行（第 ${page} 页）${filtered ? '·筛选' : ''}`)
@@ -627,6 +673,49 @@ async function equipOneSlot(ship, slotPlan, caps, options = {}) {
  */
 const DEFAULT_EQUIP_RETRIES = 3
 
+// Count physical copies across the entire port, including unavailable ones.
+// Only simulate release of a unique item on a docked, unassigned ship.
+function uniqueDockedItems(inventory, ships) {
+  const counts = new Map()
+  const docked = domain.dockedShipIds()
+  for (const item of inventory) counts.set(item.masterId, (counts.get(item.masterId) || 0) + 1)
+  return inventory.filter(item => counts.get(item.masterId) === 1 && docked.has(item.holder) &&
+    !item.onFleetShip && !ships.includes(item.holder))
+}
+
+// Read-only preflight shared by cached quest plans and the actual picker.
+function previewLoadout(id, ships, desiredEquips, options = {}) {
+  const equipsMap = poi.getStore('info.equips') || {}
+  const inv = equipment.inventory({ forDeck: id })
+
+  const possible = options.repairUniqueHolders && options.allowStripIdle !== false
+    ? uniqueDockedItems(inv, ships) : []
+  const unlock = new Set(possible.map(item => item.instanceId))
+  const plan = equipPlan.planDeckLoadout({
+    deckId: id,
+    ships,
+    desiredEquips,
+    shipLookup: liveShipObject,
+    inventory: unlock.size ? inv.map(item => unlock.has(item.instanceId) ? { ...item, available: true } : item) : inv,
+    equipsMap,
+    options: {
+      byInstance: Boolean(options.byInstance),
+      allowStripIdle: options.allowStripIdle !== false,
+    },
+  })
+
+  const changedSteps = plan.steps.filter(s => s.changed)
+  const donors = new Map()
+  for (const step of changedSteps) {
+    for (const slot of step.slots) {
+      if (slot.action !== 'equip' || !unlock.has(slot.instanceId)) continue
+      if (!donors.has(slot.fromShip)) donors.set(slot.fromShip, [])
+      donors.get(slot.fromShip).push(slot)
+    }
+  }
+  return { plan, changedSteps, donors }
+}
+
 /**
  * Single attempt of applying desired equipment to `deckId`.
  * Separated from `applyDeckEquipment` so failed passes can retry from the live post-failure
@@ -646,22 +735,7 @@ async function applyDeckEquipmentOnce(deckId, desiredEquips, options = {}) {
   const deck = domain.getDeck(id)
   if (!deck) return { ok: false, nonRetryable: true, reason: `找不到第 ${id} 舰队` }
   const ships = (deck.api_ship || []).map(n => Math.max(0, Number(n) || 0)).slice(0, 6)
-  const equipsMap = poi.getStore('info.equips') || {}
-  const inv = equipment.inventory({ forDeck: id })
-
-  const plan = equipPlan.planDeckLoadout({
-    deckId: id,
-    ships,
-    desiredEquips,
-    shipLookup: liveShipObject,
-    inventory: inv,
-    equipsMap,
-    options: {
-      byInstance: Boolean(options.byInstance),
-      allowStripIdle: options.allowStripIdle !== false,
-    },
-  })
-
+  const { plan, changedSteps, donors } = previewLoadout(id, ships, desiredEquips, options)
   for (const warn of plan.warnings) log.warn(`[自动换装] ${warn}`)
   if (plan.missingCount) {
     return { ok: false, nonRetryable: true, changed: 0, warnings: plan.warnings, reason: plan.warnings.join('；') }
@@ -676,7 +750,6 @@ async function applyDeckEquipmentOnce(deckId, desiredEquips, options = {}) {
     }
   }
 
-  const changedSteps = plan.steps.filter(s => s.changed)
   const neededShips = changedSteps.map(s => s.slotIndex)
   const neededSlots = []
   for (const s of changedSteps) {
@@ -685,6 +758,9 @@ async function applyDeckEquipmentOnce(deckId, desiredEquips, options = {}) {
     }
   }
   const caps = readiness({ deckId: id, shipIndices: neededShips, slotIndices: neededSlots })
+  if (donors.size && (!caps.canDeprive || options.useFilter === false)) {
+    return { ok: false, nonRetryable: true, reason: '跨舰换装需要实例筛选和拆装确认锚点，未使用高速修复桶' }
+  }
   if (!caps.ok) {
     return {
       ok: false,
@@ -711,15 +787,34 @@ async function applyDeckEquipmentOnce(deckId, desiredEquips, options = {}) {
   try {
     const docked = domain.dockedShipIds()
     const repairing = changedSteps.filter(step => docked.has(step.shipId))
+    for (const [shipId, slots] of donors) {
+      const shipName = liveShipObject(shipId)?.name || '#' + shipId
+      log.info(`[自动换装] 唯一装备 ${slots.map(s => s.name).join('、')} 在入渠中的 ${shipName}，准备高速修复`)
+      repairing.push({
+        shipId, shipName,
+        checkDonor() {
+          const cfg = require('./settings').settings.get()
+          if (!cfg.master || !cfg.questChain.enabled || cfg.questChain.session !== live.questChain.session) return false
+          const fresh = domain.getDeck(id)?.api_ship
+          if (!fresh || ships.some((n, i) => n && Number(fresh[i]) !== n)) return false
+          const unique = uniqueDockedItems(equipment.inventory({ forDeck: id }), ships)
+          return slots.every(s => unique.some(item => item.holder === shipId &&
+            item.masterId === s.masterId && item.instanceId === s.instanceId))
+        },
+      })
+    }
     if (repairing.length) {
       const repair = await require('./dock-flow').finishForEquipment(id, repairing, { manual: manualRun })
       if (!repair.ok) return { ...repair, changed, repairBlocked: true }
       const freshDeck = domain.getDeck(id)
       const remaining = domain.dockedShipIds()
-      if (!poi.getDockStatus().length || changedSteps.some(step =>
+      if (!poi.getDockStatus().length || [...donors.keys()].some(shipId => remaining.has(shipId)) || changedSteps.some(step =>
         remaining.has(step.shipId) || Number(freshDeck?.api_ship?.[step.slotIndex]) !== step.shipId)) {
         return { ok: false, changed, repairBlocked: true, reason: '修复后舰队位置或出渠状态未确认，暂停换装' }
       }
+      // Never send a speculative allocation to the picker. Rebuild it after
+      // returning to port, without allowing a second donor repair pass.
+      if (donors.size) return { replanAfterRepair: true }
     }
     if (options.useFilter !== false) useFilter = await gameFilter.beginForApply(id, ships, allocated)
     if (!useFilter && changedSteps.some(step => step.slots.some(p => p.action === 'equip' && (p.slot === 6 || p.fromShip)))) {
@@ -765,14 +860,14 @@ async function applyDeckEquipmentOnce(deckId, desiredEquips, options = {}) {
         }
       }
 
-      for (const slotPlan of orderedStepSlots(step.slots)) {
+      for (const slotPlan of orderedStepSlots(step.slots, ship.id)) {
         if (slotPlan.action === 'keep' || slotPlan.action === 'missing') continue
         // eslint-disable-next-line no-await-in-loop
         // `useFilter` is decided here, not by the caller: the plan was pushed above and the slot
         // picker's answer is what decides the row.  Forgetting to pass it made every slot fall
         // through to the paging path with the filter plainly on — measured, 40 presses of the
         // pager looking for page 39 of a list that had one item on page 1.
-        const res = await equipOneSlot(ship, slotPlan, caps, { ...options, useFilter, deckMembers: ships, deckId: id, shipIndex: step.slotIndex })
+        const res = await equipOneSlot(ship, slotPlan, caps, { ...options, desiredEquips, useFilter, deckMembers: ships, deckId: id, shipIndex: step.slotIndex })
         if (!res.ok) {
           return { ok: false, changed, repairBlocked: res.repairBlocked, reason: `${step.shipName} ${res.reason}`, warnings: plan.warnings }
         }
@@ -786,6 +881,11 @@ async function applyDeckEquipmentOnce(deckId, desiredEquips, options = {}) {
       .catch(err => ({ ok: false, reason: err && err.message }))
     if (!home.ok) {
       log.warn(`换装完成，但没能回到母港：${home.reason || home.via || '未知原因'}`)
+    }
+    // Removing a teammate's item can shift later slots that were originally marked keep.
+    if (changedSteps.some(step => step.slots.some(p => p.fromShip && ships.includes(p.fromShip))) &&
+        previewLoadout(id, ships, desiredEquips, options).plan.needsChange) {
+      return { ok: false, changed, reason: '同队调拨后装备格有变化，重新规划换装' }
     }
     return { ok: true, changed, warnings: plan.warnings, home }
   } finally {
@@ -814,6 +914,10 @@ async function applyDeckEquipment(deckId, desiredEquips, options = {}) {
     try {
       // eslint-disable-next-line no-await-in-loop
       res = await applyDeckEquipmentOnce(deckId, desiredEquips, options)
+      if (res.replanAfterRepair) {
+        options = { ...options, repairUniqueHolders: false }
+        res = await applyDeckEquipmentOnce(deckId, desiredEquips, options)
+      }
     } catch (err) {
       const message = err && err.message ? err.message : String(err)
       if (/紧急停止|总开关/.test(message)) throw err
@@ -848,5 +952,6 @@ module.exports = {
   pagerLayout,
   detectRemodelScreen,
   goToRemodel,
+  previewLoadout,
   applyDeckEquipment,
 }
