@@ -13,8 +13,8 @@
  *
  *   api_state          1 = not accepted, 2 = in progress, 3 = completed
  *   api_progress_flag  0 = under 50%, 1 = 50%+, 2 = 80%+
- *   api_category       1 編成, 2 出撃, 3 遠征, 4 補給, 5 工廠, 6 改修, 7 改装, 8–10 出撃系, 11 改修系
- *   api_type           1 daily, 2 weekly, 3 monthly, 4 quarterly?, 5 yearly, 6 other
+ *   api_category       1 編成, 2 出撃, 3 演習, 4 遠征, 5 補給, 6 工廠, 7 改装, 8–10 出撃系, 11 改修系
+ *   api_type           1 daily, 2 weekly, 3 monthly, 4 once, 5 includes Bd4/Bd6, 6 other
  *
  * `api_state` 4 ("completed and rewarded") does not exist as a distinct value in this
  * client's model: a quest that has been collected is simply no longer in the list.  So a
@@ -69,8 +69,7 @@ const CATEGORY = {
 /**
  * Categories this plugin can actually finish.
  *
- * 演習 (3) is reserved for the exercise module. The general quest queue does
- * not accept exercise quests on its own.
+ * The general queue may accept recurring exercise quests in either practice mode.
  *
  * 編成 (1) is excluded for the same reason: the composition flow serves expedition requirements, not
  * the composition quests.
@@ -78,7 +77,7 @@ const CATEGORY = {
  * @param {number} category
  * @returns {boolean}
  */
-const USABLE_CATEGORIES = [2, 4, 5, 8, 9, 10]
+const USABLE_CATEGORIES = [2, 3, 4, 5, 8, 9, 10]
 // Only these recurring modernization quests, not the entire remodel tab.
 const MODERNIZATION_QUESTS = [702, 703]
 
@@ -101,11 +100,13 @@ function preferredCategories(settings) {
   const out = []
   const on = name => Boolean(settings && settings[name] && settings[name].enabled)
   if (on('modernize')) out.push(7)
+  if (on('practice')) out.push(3)
   // 補給 (5) first: the pre-sortie resupply and the dock work both happen before a sortie, so a quest
   // they complete is the cheapest one to carry
-  if (on('sortie') || on('repair')) out.push(5)
+  const sorties = on('sortie') || (on('quest') && settings.quest.idleSortie)
+  if (sorties || on('repair')) out.push(5)
   if (on('expedition')) out.push(4)
-  if (on('sortie')) out.push(2, 8, 9, 10)
+  if (sorties) out.push(2, 8, 9, 10)
   return out
 }
 
@@ -141,8 +142,16 @@ function acceptanceOptions(settings) {
     extraQuestNos: MODERNIZATION_QUESTS,
     preferCategories: preferredCategories(settings),
     skip: acceptanceSkips(cfg.skipQuests),
-    meets: no => conditions.allowQuest(no, table, settings),
+    meets: no => require('./quest-routes').check(no, table, settings),
   }
+}
+
+// Date-limited dailies share type 5 with unrelated quests. The server decides
+// when they appear. Preserve the raw type for tab navigation.
+function periodType(quest) {
+  const type = Number(quest?.type ?? quest?.api_type)
+  const no = Number(quest?.no ?? quest?.api_no)
+  return type === 5 && (no === 211 || no === 212) ? 1 : type
 }
 
 /** How a quest is named in logs and the panel. */
@@ -154,7 +163,7 @@ function label(quest) {
 }
 
 function typeName(quest) {
-  const raw = Number(quest && (quest.type != null ? quest.type : quest.api_type))
+  const raw = periodType(quest)
   return TYPE[raw] || `type${raw || 0}`
 }
 
@@ -202,9 +211,21 @@ const seen = new Map()
  */
 let fetchedAt = 0
 
+// 04:00 UTC+8 is 20:00 UTC. Shift that boundary to UTC midnight, independently
+// of the desktop's timezone and of the practice opponent refresh schedule.
+function questDay(at = Date.now()) {
+  return Math.floor((at + 4 * 3600000) / 86400000)
+}
+
+let cacheDay = questDay()
+function ensureCurrentDay() {
+  if (cacheDay !== questDay()) resetCache()
+}
+
 /** Record a batch of quests, newest state winning per quest number. */
 function remember(list) {
   if (!Array.isArray(list)) return
+  ensureCurrentDay()
   fetchedAt = Date.now()
   let added = 0
   for (const raw of list) {
@@ -218,6 +239,7 @@ function remember(list) {
 
 /** Milliseconds since the client last sent a quest list; `Infinity` if it never has. */
 function ageMs() {
+  ensureCurrentDay()
   return fetchedAt ? Date.now() - fetchedAt : Infinity
 }
 
@@ -228,7 +250,12 @@ function forget() {
 
 // A generic quest tick must not immediately undo the chain's low-rate decision.
 const deferred = new Set()
+function deferAcceptance(no) {
+  ensureCurrentDay()
+  deferred.add(Number(no))
+}
 function acceptanceSkips(text) {
+  ensureCurrentDay()
   return [...parseQuestNumbers(text), ...deferred]
 }
 
@@ -242,6 +269,7 @@ function acceptanceSkips(text) {
  * and their age looked fresh.
  */
 function resetCache() {
+  cacheDay = questDay()
   deferred.clear()
   seen.clear()
   fetchedAt = 0
@@ -257,6 +285,7 @@ function resetCache() {
  * @returns {Array<object>} normalised quests, sorted by number
  */
 function known() {
+  ensureCurrentDay()
   const merged = new Map(seen)
   const store = poi.getQuests() || {}
   const active = store.activeQuests || {}
@@ -359,9 +388,11 @@ module.exports = {
   preferredCategories,
   parseQuestNumbers,
   acceptanceSkips,
-  deferAcceptance: no => deferred.add(Number(no)),
+  deferAcceptance,
+  questDay,
   label,
   typeName,
+  periodType,
   categoryName,
   normalise,
   remember,
